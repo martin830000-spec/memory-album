@@ -134,6 +134,42 @@ const routeCandidates=[
   {id:'general',modeKey:'korean_lao_general_test_multilang_network_mode_v1',statsKey:'korean_lao_general_test_multilang_network_stats_v1'}
 ];
 
+// A fresh handoff selects the editor UI. The server still checks the private key
+// on every owner request. A new visit to the bare URL never inherits that role.
+function fromMainApp(){
+  const params=new URLSearchParams(location.search);
+  const handoff=readMainBridge();
+  const age=Date.now()-Number(handoff.at);
+  let resumed=params.get('from')==='main' && history.state?.[ALBUM_HISTORY_KEY] && history.state?.editor===true;
+  if(params.has('__album_v'))try{
+    const saved=JSON.parse(sessionStorage.getItem('album_editor_update')||'null');
+    sessionStorage.removeItem('album_editor_update');
+    if(saved?.version===params.get('__album_v') && Date.now()-saved.at<60000)resumed=true;
+  }catch(_){}
+  const fresh=params.get('from')==='main' && ['husband','wife'].includes(params.get('mode')) &&
+    handoff.source==='couple-app' && handoff.mode===params.get('mode') &&
+    age>=0 && age<120000 && handoff.consumed!==true;
+  if(fresh)lsSet(MAIN_BRIDGE_STORAGE,JSON.stringify({...handoff,consumed:true}));
+  return Boolean((fresh||resumed) && (lsGet(ACCESS_KEY_STORAGE).trim() || lsGet(ACCESS_KEY_FALLBACK_STORAGE).trim()));
+}
+const viewOnly=!fromMainApp();
+body.classList.toggle('view-only',viewOnly);
+const guestLangKey='memory_album_view_language';
+if(viewOnly){
+  Object.assign(I18N.ko,{
+    appSubtitle:'가족 사진첩 · 보기 전용',footer:'가족과 함께 보는 추억사진첩',
+    folderEmptyTitle:'표시할 앨범이 없습니다',folderEmptyText:'잠시 후 새로고침해 주세요.',
+    folderSubtitle:'보기 전용',photoEmptyText:'다른 폴더를 둘러보세요.',
+    authMissing:'지금은 사진첩을 열 수 없습니다. 잠시 후 다시 시도해 주세요.'
+  });
+  Object.assign(I18N.lo,{
+    appSubtitle:'ອະລະບໍ້າຄອບຄົວ · ເບິ່ງໄດ້ຢ່າງດຽວ',footer:'ຄວາມຊົງຈຳຂອງຄອບຄົວ',
+    folderEmptyTitle:'ຍັງບໍ່ມີອະລະບໍ້າ',folderEmptyText:'ກະລຸນາລອງໃໝ່ອີກຄັ້ງ.',
+    folderSubtitle:'ເບິ່ງໄດ້ຢ່າງດຽວ',photoEmptyText:'ລອງເບິ່ງໂຟນເດີອື່ນ.',
+    authMissing:'ບໍ່ສາມາດເປີດອະລະບໍ້າໄດ້. ກະລຸນາລອງໃໝ່.'
+  });
+}
+
 let state={
   userMode:readIncomingMode(),
   route:null,
@@ -210,7 +246,7 @@ let viewerSwipeLastX=0;
 let viewerSwipeLastY=0;
 let viewerSwipeStartedAt=0;
 const VIEWER_MAX_SCALE=5;
-const THUMB_CONCURRENCY=(navigator.connection&&navigator.connection.saveData)?4:8;
+const THUMB_CONCURRENCY=viewOnly?3:(navigator.connection&&navigator.connection.saveData)?4:8;
 const THUMB_EAGER_COUNT=window.innerWidth<=600?10:16;
 
 function lsGet(key){try{return localStorage.getItem(key)||''}catch(_){return''}}
@@ -218,6 +254,10 @@ function lsSet(key,value){try{localStorage.setItem(key,String(value));return tru
 function uiLang(){return state.userMode==='wife'?'lo':'ko'}
 function t(key,...args){const v=I18N[uiLang()][key]??I18N.ko[key]??key;return typeof v==='function'?v(...args):v}
 function readIncomingMode(){
+  if(viewOnly){
+    const lang=lsGet(guestLangKey)||navigator.language;
+    return /^lo(-|$)/i.test(lang)?'wife':'husband';
+  }
   try{
     const u=new URL(location.href);
     const incoming=String(u.searchParams.get('mode')||'').toLowerCase();
@@ -244,7 +284,7 @@ function returnToMainApp(){
     location.href=String(cfg.mainAppBase||'/wife/');
   }
 }
-function albumHistoryState(view,id=''){return{[ALBUM_HISTORY_KEY]:true,view,id}}
+function albumHistoryState(view,id=''){return{[ALBUM_HISTORY_KEY]:true,editor:!viewOnly,view,id}}
 function albumUrl(view,id=''){
   const base=location.pathname+location.search;
   if(view==='recent')return base+'#recent';
@@ -274,6 +314,7 @@ function appBusyForUpdate(){
 }
 function reloadForVersion(version){
   const u=new URL(location.href);
+  if(!viewOnly)try{sessionStorage.setItem('album_editor_update',JSON.stringify({at:Date.now(),version}))}catch(_){}
   u.searchParams.set('__album_v',String(version||Date.now()));
   location.replace(u.toString());
 }
@@ -615,7 +656,7 @@ function normalizeModeInUrl(){
     const u=new URL(location.href);
     const incoming=String(u.searchParams.get('mode')||'').toLowerCase();
     let changed=false;
-    if(incoming==='husband'||incoming==='wife'){
+    if(viewOnly && (incoming==='husband'||incoming==='wife')){
       u.searchParams.delete('mode');u.searchParams.delete('from');u.searchParams.delete('bridge');changed=true;
     }
     if(u.searchParams.has('__album_v')){u.searchParams.delete('__album_v');changed=true}
@@ -669,6 +710,7 @@ function apiBases(){
   return [...new Set(preferred.filter(Boolean))];
 }
 function accessKey(){
+  if(viewOnly)return '';
   const primary=String(lsGet(ACCESS_KEY_STORAGE)||'').trim();
   if(primary){
     if(lsGet(ACCESS_KEY_FALLBACK_STORAGE)!==primary)lsSet(ACCESS_KEY_FALLBACK_STORAGE,primary);
@@ -683,13 +725,18 @@ function createRequestId(){
 }
 async function apiFetch(path,options={}){
   const bases=apiBases();if(!bases.length)throw Object.assign(new Error('API_NOT_CONFIGURED'),{code:'API_NOT_CONFIGURED'});
-  const key=accessKey();if(!key)throw Object.assign(new Error('ACCESS_KEY_MISSING'),{code:'ACCESS_KEY_MISSING'});
+  const key=accessKey();if(!viewOnly&&!key)throw Object.assign(new Error('ACCESS_KEY_MISSING'),{code:'ACCESS_KEY_MISSING'});
   const fetchOptions={...options};const providedRequestId=String(fetchOptions.requestId||'').trim();delete fetchOptions.requestId;
   const method=String(fetchOptions.method||'GET').toUpperCase();
+  if(viewOnly){
+    if(method!=='GET'||!/^\/api\/(folders|folder|recent|thumb|preview)(\?|$)/.test(path))throw new Error('view_only');
+    path='/api/view'+path.slice(4);
+    fetchOptions.cache='no-store';
+  }
   const requestId=providedRequestId||(!['GET','HEAD'].includes(method)?createRequestId():'');
   let lastError=null;
   for(let i=0;i<bases.length;i++){
-    const headers=new Headers(fetchOptions.headers||{});headers.set('X-Album-Key',key);if(requestId)headers.set('X-Album-Request-Id',requestId);
+    const headers=new Headers(fetchOptions.headers||{});if(key)headers.set('X-Album-Key',key);if(requestId)headers.set('X-Album-Request-Id',requestId);
     try{
       const res=await fetch(bases[i]+path,{...fetchOptions,headers,cache:fetchOptions.cache||'no-store'});
       if(res.ok)return res;
@@ -741,6 +788,7 @@ async function loadFolders(showError=true){
   }catch(e){
     if(loadSeq!==rootLoadSeq)return;
     state.folders=[];renderFolders();
+    if(viewOnly)albumList.textContent=t('authMissing');
     if(showError)handleApiError(e,t('loadFailed'));
   }
 }
@@ -783,6 +831,10 @@ function renderMedia(){
   setupThumbObserver();
 }
 function bindPhotoTile(btn,index){
+  if(viewOnly){
+    btn.addEventListener('click',()=>openViewer(index,true));
+    return;
+  }
   let timer=0,previewTimer=0,startX=0,startY=0,longPressed=false;
   const clear=()=>{if(timer){clearTimeout(timer);timer=0}};
   const clearPreview=()=>{if(previewTimer){clearTimeout(previewTimer);previewTimer=0}};
@@ -821,6 +873,7 @@ function updateSelectionBar(){
   $('selectAllBtn').textContent=count>0&&count===total?t('clearAll'):t('selectAll');
 }
 function setSelectionMode(enabled){
+  if(viewOnly)return;
   selectionMode=!!enabled;
   if(!selectionMode)selectedMediaIds.clear();
   photoGrid.classList.toggle('selection-mode',selectionMode);
@@ -1847,6 +1900,14 @@ async function loadViewerMedia(item,index,loadSeq){
     viewerImage.classList.remove('viewer-image-hidden');
     viewerLoading.hidden=true;
   });
+  if(viewOnly){
+    await previewPromise;
+    if(current()&&!thumbUrl&&!viewerImage.src){
+      viewerLoading.textContent=t('loadFailed');
+      viewerLoading.hidden=false;
+    }
+    return;
+  }
   scheduleViewerNeighborPrefetch(loadSeq);
 
   try{
@@ -2056,5 +2117,13 @@ window.addEventListener('beforeunload',()=>{
   thumbUrls.clear();thumbUrlCache.clear();previewUrlCache.clear();previewInflight.clear();
 });
 
+if(viewOnly){
+  const toggle=$('guestLanguageBtn');
+  toggle.textContent=uiLang()==='lo'?'한국어':'ພາສາລາວ';
+  toggle.addEventListener('click',()=>{
+    lsSet(guestLangKey,uiLang()==='lo'?'ko':'lo');
+    location.reload();
+  });
+}
 applyLanguage();renderSharedRoute();normalizeModeInUrl();initAlbumHistory();loadFolders(false);
-setTimeout(async()=>{const updating=await checkForAppUpdate(true);if(!updating)showUpdatePopupIfNeeded(false)},1200);
+setTimeout(async()=>{const updating=await checkForAppUpdate(true);if(!updating&&!viewOnly)showUpdatePopupIfNeeded(false)},1200);

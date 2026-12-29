@@ -44,7 +44,121 @@ app.use((req, res, next) => {
   next();
 });
 
-app.get('/api/health', (_req, res) => res.json({ ok: true, service: 'memory-album-api', version: '0.5.9' }));
+app.get('/api/health', (_req, res) => res.json({ ok: true, service: 'memory-album-api', version: '0.6.0' }));
+
+// This router is public. Keep it separate from all owner routes, including
+// original downloads and trash. Never use the owner's cached access decisions.
+const publicView = express.Router({ caseSensitive: true, strict: true });
+const folderType = 'application/vnd.google-apps.folder';
+const pendingViews = new Map();
+function together(key, load) {
+  if (!pendingViews.has(key)) {
+    pendingViews.set(key, Promise.resolve().then(load).finally(() => pendingViews.delete(key)));
+  }
+  return pendingViews.get(key);
+}
+function unavailable() {
+  return Object.assign(new Error('unavailable'), { status: 404 });
+}
+async function visibleEntry(id, image = false) {
+  if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(id) || id === ROOT_ID) throw unavailable();
+  let entry;
+  let current = id;
+  for (let level = 0; level < 24; level++) {
+    const file = current;
+    const fields = 'id,name,mimeType,trashed,parents,createdTime,modifiedTime' +
+      (image && !level ? ',thumbnailLink' : '');
+    const meta = await together('meta:' + fields + ':' + file, () => getMeta(file, fields));
+    if (meta.id !== file || meta.trashed !== false || meta.parents?.length !== 1) throw unavailable();
+    if (image && !level ? !String(meta.mimeType).startsWith('image/') : meta.mimeType !== folderType) throw unavailable();
+    entry ||= meta;
+    current = meta.parents[0];
+    if (current === ROOT_ID) return entry;
+  }
+  throw unavailable();
+}
+function guestFolder(row, lang) {
+  const name = row.name;
+  const translated = KNOWN_LAO_FOLDER_NAMES.get(name) || translationCache.get(row.id + '\n' + name);
+  return { id: row.id, name, displayName: lang === 'lo' && translated ? translated : name,
+    createdTime: row.createdTime, modifiedTime: row.modifiedTime };
+}
+function guestPhoto(row) {
+  return { id: row.id, name: row.name, createdTime: row.createdTime, modifiedTime: row.modifiedTime,
+    imageTime: row.imageMediaMetadata?.time || '', thumbVersion: row.modifiedTime || row.createdTime || '' };
+}
+function visibleChildren(parent) {
+  return together('children:' + parent, async () => {
+    const rows = await driveListAll({
+      q: `'${escapeQuery(parent)}' in parents and trashed = false`,
+      orderBy: 'modifiedTime desc', pageSize: '1000',
+      fields: 'nextPageToken,files(id,name,mimeType,createdTime,modifiedTime,parents,trashed,imageMediaMetadata(time))'
+    }, Infinity);
+    return rows.filter(row => row.trashed === false && row.parents?.length === 1 && row.parents[0] === parent);
+  });
+}
+async function guestRecent() {
+  const queue = [ROOT_ID], seen = new Set(), media = [];
+  while (queue.length && seen.size < 250) {
+    const id = queue.shift();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    for (const row of await visibleChildren(id)) {
+      if (row.mimeType === folderType) queue.push(row.id);
+      else if (row.mimeType?.startsWith('image/')) media.push(guestPhoto(row));
+    }
+  }
+  return media.sort((a,b) => Date.parse(b.createdTime) - Date.parse(a.createdTime)).slice(0,120);
+}
+publicView.use((req, res, next) => {
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow, noimageindex, noarchive');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-store');
+  if (process.env.ALBUM_PUBLIC_VIEW === 'off' || !process.env.ALBUM_ACCESS_KEY || req.method !== 'GET') {
+    return res.sendStatus(403);
+  }
+  next();
+});
+publicView.get(['/folders', '/folder', '/recent'], async (req, res, next) => {
+  try {
+    if (req.path === '/recent') return res.json({ ok: true, media: await together('recent', guestRecent) });
+    const root = req.path === '/folders';
+    const loose = !root && req.query.id === '__root__';
+    const folder = root ? null : loose ? { id: ROOT_ID } : await visibleEntry(req.query.id);
+    const rows = await visibleChildren(root ? ROOT_ID : folder.id);
+    const folders = rows.filter(row => row.mimeType === folderType).map(row => guestFolder(row, req.query.lang));
+    const looseFolder = { id: '__root__', name: req.query.lang === 'lo' ? 'ຮູບທີ່ບໍ່ຢູ່ໃນໂຟນເດີ' : '폴더 밖 사진' };
+    if (root) {
+      if (rows.some(row => row.mimeType?.startsWith('image/'))) {
+        folders.unshift(looseFolder);
+      }
+      return res.json({ ok: true, folders });
+    }
+    const media = rows.filter(row => row.mimeType?.startsWith('image/')).map(guestPhoto);
+    res.json({ ok: true, folder: loose ? looseFolder : guestFolder(folder, req.query.lang), folders: loose ? [] : folders, media });
+  } catch (err) { next(err); }
+});
+publicView.get(['/thumb', '/preview'], async (req, res, next) => {
+  try {
+    const meta = await visibleEntry(req.query.id, true);
+    if (!meta.thumbnailLink) return thumbnailNotReady(res, meta.id, 'link_missing');
+    const url = sizedThumbnailUrl(meta.thumbnailLink, req.path === '/thumb' ? 640 : 2048);
+    const token = await getGoogleToken();
+    const upstream = await fetchGoogle(url, { headers: { Authorization: 'Bearer ' + token } });
+    if (!/^image\/(jpeg|png|webp|gif|avif)(;|$)/i.test(upstream.headers.get('content-type') || '')) {
+      await upstream.body?.cancel();
+      throw unavailable();
+    }
+    return pipeGoogleResponse(upstream, res, '', false);
+  } catch (err) { next(err); }
+});
+publicView.use((_req, res) => res.sendStatus(404));
+publicView.use((err, _req, res, _next) => {
+  if (res.headersSent) return res.end();
+  const status = [400, 403, 404].includes(err.status) ? 404 : 503;
+  res.status(status).json({ ok: false, error: 'view_unavailable' });
+});
+app.use('/api/view', publicView);
 
 app.use('/api', (req, res, next) => {
   if (req.path === '/health') return next();
@@ -544,6 +658,11 @@ app.use((err, _req, res, _next) => {
 app.listen(PORT, () => console.log(`memory-album-api listening on :${PORT}`));
 
 async function getGoogleToken(force = false) {
+  if (!force && tokenCache.token && Date.now() < tokenCache.expiresAt - 60000) return tokenCache.token;
+  return together('broker', () => requestGoogleToken(force));
+}
+
+async function requestGoogleToken(force) {
   if (!force && tokenCache.token && Date.now() < tokenCache.expiresAt - 60000) return tokenCache.token;
 
   const broker = String(process.env.ALBUM_TOKEN_BROKER_URL || '');

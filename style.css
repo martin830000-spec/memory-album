@@ -298,3 +298,18 @@ body.light .app-toast{background:rgba(32,38,48,.94);color:#fff}
 /* V0.6.17 · prevent broken-image filename from overlapping viewer loading text */
 .viewer-stage img.viewer-image-hidden{visibility:hidden}
 .viewer-loading{z-index:2;pointer-events:none}
+
+/* Public gallery. Server permissions are independent of these controls. */
+body:not(.view-only) #guestLanguageBtn,
+.view-only :is(#manualBtn,#mainAppBtn,#uploadHomeBtn,#createFolderBtn,#trashBtn,
+  #selectPhotosBtn,#createSubfolderBtn,#renameFolderBtn,#uploadFolderBtn,#deleteFolderBtn,
+  #selectionBar,.viewer-tools,.hero,#photoInput){display:none!important}
+.view-only .actions{grid-template-columns:minmax(0,1fr)}
+.view-only .viewer-top{grid-template-columns:44px minmax(0,1fr) 44px;grid-template-rows:auto;
+  grid-template-areas:"close title .";min-height:calc(54px + env(safe-area-inset-top))}
+.view-only .viewer-title-wrap{grid-area:title}
+.view-only .topbar{flex-wrap:wrap;align-items:center}
+.view-only .topbar>div:first-child{flex:1 1 180px}
+.view-only .top-actions{margin-left:auto}
+.view-only .sub{font-size:13px;line-height:1.6}
+.view-only .photo-thumb,.view-only #viewerImage{-webkit-touch-callout:none}
